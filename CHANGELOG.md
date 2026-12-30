@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Direct mode setup now writes the composite stream-effect list and the SFX processing-modes declaration the audio engine builds the chain from, so the APO actually loads on current Windows builds. Calibration now explains when Direct mode is not set up instead of reporting a misleading noise-floor failure.
+
 ## 0.1.1 (2026-11-13)
 
 - Installing or upgrading while WinFX is running now works in silent installs (winget). Setup asks WinFX to quit, instead of showing a prompt that a silent install answers with Cancel, and starts it again in the tray afterwards.

@@ -10,8 +10,9 @@
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{ERROR_SUCCESS, PROPERTYKEY};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE, REG_SZ, RRF_RT_ANY, RegCloseKey, RegEnumKeyExW,
-    RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE, REG_MULTI_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RRF_RT_ANY, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
+    RegSetValueExW,
 };
 use windows::core::{GUID, PCWSTR};
 
@@ -20,6 +21,14 @@ pub const CLSID_MFX: GUID = GUID::from_u128(0xb1392a38_ebf1_43a8_b2bb_0ec0e7e87d
 
 const CAPTURE: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture";
 const SFX_VALUE: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},5";
+/// CompositeFX stream-effect list: the audio engine builds the SFX chain from
+/// this MULTI_SZ, not from the singular `,5` value above.
+const COMPOSITE_SFX_VALUE: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},13";
+/// PKEY_SFX_ProcessingModes_Supported_For_Streaming: without this declaration
+/// the engine does not consider the endpoint to support SFX streaming at all.
+const SFX_MODES_VALUE: &str = "{d3993a3f-99c2-4402-b5ec-a92a0367664b},5";
+const MODE_DEFAULT: &str = "{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}";
+const MODE_COMMUNICATIONS: &str = "{98951333-B9CD-48B1-A0A3-FF40682D73F7}";
 const DISABLE_SYSFX: PROPERTYKEY =
     PROPERTYKEY { fmtid: GUID::from_u128(0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e), pid: 5 };
 
@@ -129,9 +138,17 @@ fn endpoint(guid: &str) -> Option<Endpoint> {
         name: get(&props, "{a45c254e-df1c-4efd-8020-67d146a850e0},2")?,
         device: get(&props, "{b3f8fa53-0004-438e-9003-51a46e139bfc},6").unwrap_or_default(),
         state: get(&base, "DeviceState").and_then(|s| s.parse().ok()).unwrap_or(0),
-        attached: get(&format!(r"{base}\FxProperties"), SFX_VALUE)
-            .is_some_and(|v| v.eq_ignore_ascii_case(&clsid_string(&CLSID_SFX))),
+        attached: get_multi(&format!(r"{base}\FxProperties"), COMPOSITE_SFX_VALUE)
+            .is_some_and(|list| list.iter().any(|v| v.eq_ignore_ascii_case(&clsid_string(&CLSID_SFX)))),
     })
+}
+
+/// True if the APO is assigned to the endpoint in any way: the composite
+/// list that actually loads it, or the singular value older setups wrote.
+fn attached_any(guid: &str) -> bool {
+    endpoint(guid).is_some_and(|e| e.attached)
+        || get(&format!(r"{CAPTURE}\{guid}\FxProperties"), SFX_VALUE)
+            .is_some_and(|v| v.eq_ignore_ascii_case(&clsid_string(&CLSID_SFX)))
 }
 
 /// Every capture endpoint (any state) for the same input as `guid`: same
@@ -158,21 +175,106 @@ pub fn set_enhancements(device_id: &str, on: bool) -> windows::core::Result<()> 
     policy::set_fx_u32(device_id, &DISABLE_SYSFX, if on { 0 } else { 1 })
 }
 
-/// Point an endpoint's stream-effect slot at the APO, unelevated. Takes effect
-/// without a restart only for endpoints the audio service hasn't loaded yet.
+/// Point an endpoint's stream-effect slot at the APO, unelevated. The engine
+/// builds the SFX chain from the composite list and the processing-modes
+/// declaration; the singular `,5` value alone is only for discovery.
+/// Takes effect without a restart only for endpoints the audio service
+/// hasn't loaded yet.
 pub fn attach_unelevated(guid: &str) -> windows::core::Result<()> {
-    let key = format!(r"{CAPTURE}\{guid}\FxProperties");
-    let Some(k) = open(&key, KEY_SET_VALUE | KEY_QUERY_VALUE) else {
-        return Err(windows::Win32::Foundation::E_ACCESSDENIED.into());
-    };
-    let v = wide(&clsid_string(&CLSID_SFX));
-    let n = wide(SFX_VALUE);
-    let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) };
-    let r = unsafe { RegSetValueExW(k, PCWSTR(n.as_ptr()), None, REG_SZ, Some(bytes)) };
+    let path = format!(r"{CAPTURE}\{guid}\FxProperties");
+    // Endpoints the audio service has never used have no FxProperties key yet;
+    // create it (admin in setup, best-effort when unelevated).
+    let mut k = HKEY::default();
+    let p = wide(&path);
+    unsafe {
+        RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(p.as_ptr()),
+            None,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE | KEY_QUERY_VALUE,
+            None,
+            &mut k,
+            None,
+        )
+    }
+    .ok()?;
+    let ours = clsid_string(&CLSID_SFX);
+    let mut list = get_multi(&path, COMPOSITE_SFX_VALUE).unwrap_or_default();
+    if !list.iter().any(|v| v.eq_ignore_ascii_case(&ours)) {
+        list.push(ours.clone());
+    }
+    let mut modes = get_multi(&path, SFX_MODES_VALUE).unwrap_or_default();
+    for m in [MODE_DEFAULT, MODE_COMMUNICATIONS] {
+        if !modes.iter().any(|v| v.eq_ignore_ascii_case(m)) {
+            modes.push(m.to_string());
+        }
+    }
+    let r = set_sz(&k, SFX_VALUE, &ours)
+        .and_then(|()| set_multi(&k, COMPOSITE_SFX_VALUE, &list))
+        .and_then(|()| set_multi(&k, SFX_MODES_VALUE, &modes));
     unsafe {
         let _ = RegCloseKey(k);
     }
-    r.ok()
+    r
+}
+
+fn set_sz(k: &HKEY, name: &str, val: &str) -> windows::core::Result<()> {
+    let (n, v) = (wide(name), wide(val));
+    let b = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) };
+    unsafe { RegSetValueExW(*k, PCWSTR(n.as_ptr()), None, REG_SZ, Some(b)) }.ok()
+}
+
+fn set_multi(k: &HKEY, name: &str, values: &[String]) -> windows::core::Result<()> {
+    let w = encode_multi(values);
+    let n = wide(name);
+    let b = unsafe { std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2) };
+    unsafe { RegSetValueExW(*k, PCWSTR(n.as_ptr()), None, REG_MULTI_SZ, Some(b)) }.ok()
+}
+
+/// REG_MULTI_SZ encoding: each string null-terminated, plus a final null.
+fn encode_multi(values: &[String]) -> Vec<u16> {
+    let mut w: Vec<u16> = values.iter().flat_map(|v| v.encode_utf16().chain(std::iter::once(0))).collect();
+    w.push(0);
+    w
+}
+
+/// Read a REG_MULTI_SZ value, or None if absent / not a MULTI_SZ.
+fn get_multi(path: &str, name: &str) -> Option<Vec<String>> {
+    let (p, n) = (wide(path), wide(name));
+    let mut buf = vec![0u8; 4096];
+    let mut len = buf.len() as u32;
+    let mut ty = windows::Win32::System::Registry::REG_VALUE_TYPE::default();
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(p.as_ptr()),
+            PCWSTR(n.as_ptr()),
+            RRF_RT_ANY,
+            Some(&mut ty),
+            Some(buf.as_mut_ptr() as _),
+            Some(&mut len),
+        )
+    };
+    if r != ERROR_SUCCESS || ty.0 != 7 {
+        return None;
+    }
+    buf.truncate(len as usize);
+    let units: Vec<u16> = buf.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let mut out = Vec::new();
+    let mut cur: Vec<u16> = vec![];
+    for &u in &units {
+        if u == 0 {
+            if !cur.is_empty() {
+                out.push(String::from_utf16_lossy(&cur));
+                cur.clear();
+            }
+        } else {
+            cur.push(u);
+        }
+    }
+    Some(out)
 }
 
 /// Where setup puts the DLL.
@@ -221,6 +323,7 @@ pub fn setup(dll: &Path, endpoints: &[String]) -> Result<String, String> {
     stop_audio()?;
     let copied = std::fs::copy(dll, &target).map_err(|e| format!("copy DLL: {e}"));
     let mut log = vec![];
+    let mut failed = vec![];
     let result = (|| -> Result<(), String> {
         copied?;
         let create = |path: &str| -> Result<HKEY, String> {
@@ -303,10 +406,18 @@ pub fn setup(dll: &Path, endpoints: &[String]) -> Result<String, String> {
                 }
             }
         }
+        // One bad sibling (e.g. a stale endpoint without FxProperties) must
+        // not sink the whole setup: attach what can be attached.
         for e in &all {
             backup_fx(&e.guid);
-            attach_unelevated(&e.guid).map_err(|err| format!("attach {}: {err}", e.guid))?;
-            log.push(format!("{} ({})", e.name, e.guid));
+            if attach_unelevated(&e.guid).is_ok() {
+                log.push(format!("{} ({})", e.name, e.guid));
+            } else {
+                failed.push(format!("{} ({})", e.name, e.guid));
+            }
+        }
+        if log.is_empty() {
+            return Err(format!("could not attach to any endpoint: {}", failed.join(", ")));
         }
         Ok(())
     })();
@@ -314,14 +425,18 @@ pub fn setup(dll: &Path, endpoints: &[String]) -> Result<String, String> {
     result?;
     started?;
     let _ = ensure_data_dir();
-    Ok(format!("attached to {}", log.join(", ")))
+    let mut msg = format!("attached to {}", log.join(", "));
+    if !failed.is_empty() {
+        msg.push_str(&format!("; failed: {}", failed.join(", ")));
+    }
+    Ok(msg)
 }
 
 /// Admin only. Restore every endpoint the APO is attached to and unregister it.
 pub fn remove() -> Result<String, String> {
     let mut n = 0;
     for g in subkeys(CAPTURE) {
-        if endpoint(&g).is_some_and(|e| e.attached) {
+        if attached_any(&g) {
             restore_fx(&g);
             n += 1;
         }
@@ -344,38 +459,90 @@ pub fn remove() -> Result<String, String> {
 }
 
 fn backup_path(guid: &str) -> PathBuf {
-    data_dir().join("fx-backup").join(format!("{guid}.txt"))
+    data_dir().join("fx-backup").join(format!("{guid}.json"))
 }
 
-/// Remember the endpoint's original stream effect (first time only).
+/// The endpoint's effect assignment before WinFX attached (None = absent).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct FxBackup {
+    sfx: Option<String>,
+    composite: Option<Vec<String>>,
+    modes: Option<Vec<String>>,
+}
+
+/// Remember the endpoint's original effect assignment (first time only).
 fn backup_fx(guid: &str) {
     let p = backup_path(guid);
-    if p.exists() {
+    // Older setups backed up only `,5`, as `{guid}.txt`.
+    if p.exists() || data_dir().join("fx-backup").join(format!("{guid}.txt")).exists() {
         return;
     }
-    if let Some(orig) = get(&format!(r"{CAPTURE}\{guid}\FxProperties"), SFX_VALUE)
-        && !orig.eq_ignore_ascii_case(&clsid_string(&CLSID_SFX))
-    {
+    let path = format!(r"{CAPTURE}\{guid}\FxProperties");
+    let backup = FxBackup {
+        sfx: get(&path, SFX_VALUE),
+        composite: get_multi(&path, COMPOSITE_SFX_VALUE),
+        modes: get_multi(&path, SFX_MODES_VALUE),
+    };
+    if let Ok(json) = serde_json::to_string(&backup) {
         let _ = std::fs::create_dir_all(p.parent().unwrap());
-        let _ = std::fs::write(&p, orig);
+        let _ = std::fs::write(&p, json);
     }
 }
 
 fn restore_fx(guid: &str) {
-    let key = format!(r"{CAPTURE}\{guid}\FxProperties");
-    let Some(k) = open(&key, KEY_SET_VALUE | KEY_QUERY_VALUE) else { return };
-    let n = wide(SFX_VALUE);
-    match std::fs::read_to_string(backup_path(guid)) {
-        Ok(orig) if orig.starts_with('{') => {
-            let v = wide(orig.trim());
-            let b = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) };
-            unsafe {
-                let _ = RegSetValueExW(k, PCWSTR(n.as_ptr()), None, REG_SZ, Some(b));
-            }
+    let path = format!(r"{CAPTURE}\{guid}\FxProperties");
+    let Some(k) = open(&path, KEY_SET_VALUE | KEY_QUERY_VALUE) else { return };
+    let delete = |name: &str| -> Option<()> {
+        let n = wide(name);
+        unsafe {
+            let _ = RegDeleteValueW(k, PCWSTR(n.as_ptr()));
         }
-        _ => unsafe {
-            let _ = windows::Win32::System::Registry::RegDeleteValueW(k, PCWSTR(n.as_ptr()));
-        },
+        Some(())
+    };
+    // New backups are JSON; older ones hold just the singular `,5` value.
+    let restored = std::fs::read_to_string(backup_path(guid))
+        .ok()
+        .or_else(|| std::fs::read_to_string(data_dir().join("fx-backup").join(format!("{guid}.txt"))).ok())
+        .and_then(|text| {
+            if let Ok(b) = serde_json::from_str::<FxBackup>(&text) {
+                match b.sfx {
+                    Some(v) => {
+                        let _ = set_sz(&k, SFX_VALUE, &v);
+                    }
+                    None => {
+                        delete(SFX_VALUE);
+                    }
+                }
+                match b.composite {
+                    Some(v) => {
+                        let _ = set_multi(&k, COMPOSITE_SFX_VALUE, &v);
+                    }
+                    None => {
+                        delete(COMPOSITE_SFX_VALUE);
+                    }
+                }
+                match b.modes {
+                    Some(v) => {
+                        let _ = set_multi(&k, SFX_MODES_VALUE, &v);
+                    }
+                    None => {
+                        delete(SFX_MODES_VALUE);
+                    }
+                }
+                Some(())
+            } else if text.trim_start().starts_with('{') {
+                let _ = set_sz(&k, SFX_VALUE, text.trim());
+                delete(COMPOSITE_SFX_VALUE);
+                delete(SFX_MODES_VALUE);
+                Some(())
+            } else {
+                None
+            }
+        });
+    if restored.is_none() {
+        delete(SFX_VALUE);
+        delete(COMPOSITE_SFX_VALUE);
+        delete(SFX_MODES_VALUE);
     }
     unsafe {
         let _ = RegCloseKey(k);
@@ -383,7 +550,13 @@ fn restore_fx(guid: &str) {
 }
 
 fn stop_audio() -> Result<(), String> {
-    run_hidden("net", &["stop", "audiosrv", "/y"]).map_err(|e| format!("stop audio service: {e}"))
+    run_hidden("net", &["stop", "audiosrv", "/y"]).map_err(|e| format!("stop audio service: {e}"))?;
+    // AudioSrv can leave audiodg behind, still holding the old FxProperties
+    // cache (and the DLL). It must be gone before the DLL is copied and the
+    // endpoints are re-read; 128 just means it had already exited.
+    let _ = run_hidden("taskkill", &["/IM", "audiodg.exe", "/F", "/T"]);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    Ok(())
 }
 
 fn start_audio() -> Result<(), String> {
@@ -452,5 +625,27 @@ mod tests {
     #[test]
     fn clsid_format_matches_registry_style() {
         assert_eq!(clsid_string(&CLSID_SFX), "{77069DD4-922E-4A92-8B31-EA606FEDCE4B}");
+    }
+
+    #[test]
+    fn encode_multi_null_terminates_each_entry_and_the_list() {
+        assert_eq!(encode_multi(&[]), vec![0]);
+        assert_eq!(
+            encode_multi(&["{A}".to_string(), "{B}".to_string()]),
+            "{A}\0{B}\0\0".encode_utf16().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn fx_backup_round_trips_through_json() {
+        let backup = FxBackup {
+            sfx: Some("{00000000-0000-0000-0000-000000000000}".into()),
+            composite: Some(vec![clsid_string(&CLSID_SFX)]),
+            modes: None,
+        };
+        let back: FxBackup = serde_json::from_str(&serde_json::to_string(&backup).unwrap()).unwrap();
+        assert_eq!(back.sfx, backup.sfx);
+        assert_eq!(back.composite, backup.composite);
+        assert_eq!(back.modes, backup.modes);
     }
 }

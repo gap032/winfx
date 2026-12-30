@@ -255,13 +255,15 @@ impl MainView {
 
         let subs = vec![
             window.observe_window_appearance(|window, cx| fluent::sync(window, cx)),
-            cx.subscribe_in(&input_sel, window, |this, _, ev: &SelectEvent<Vec<SharedString>>, _, cx| {
+            cx.subscribe_in(&input_sel, window, |this, _, ev: &SelectEvent<Vec<SharedString>>, window, cx| {
                 let SelectEvent::Confirm(Some(name)) = ev else { return };
-                this.state.update(cx, |s, _| {
-                    if let Some(d) = s.inputs.iter().find(|d| d.name == name.as_ref()).cloned() {
-                        s.set_engine_config(|c| c.input = DeviceSel::device(&d));
-                    }
+                let loaded = this.state.update(cx, |s, _| {
+                    s.inputs.iter().find(|d| d.name == name.as_ref()).cloned().map(|d| s.set_input(&d)).unwrap_or(false)
                 });
+                if loaded {
+                    this.sync_preset_sel(window, cx);
+                    this.rebuild_cards(window, cx);
+                }
                 this.refresh_apo(cx);
                 cx.notify();
             }),
@@ -868,6 +870,20 @@ impl MainView {
         cx.notify();
     }
 
+    /// Point the preset selector at the active preset.
+    fn sync_preset_sel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (presets, current) = {
+            let s = self.state.read(cx);
+            (s.presets.clone(), s.config.preset.clone())
+        };
+        let row = current.and_then(|c| presets.iter().position(|p| *p == c)).map(IndexPath::new);
+        let items: Vec<SharedString> = presets.into_iter().map(Into::into).collect();
+        self.preset_sel.update(cx, |s, cx| {
+            s.set_items(items, window, cx);
+            s.set_selected_index(row, window, cx);
+        });
+    }
+
     /// Pick up presets added, renamed or removed in the folder outside the app.
     fn poll_presets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (changed, presets, current) = self.state.update(cx, |s, _| {
@@ -1027,7 +1043,39 @@ impl MainView {
 
     // ---------- gate calibration ----------
 
+    /// Why calibration can't hear the input, if it can't: in direct mode the
+    /// input meters only come from the APO on the device, so they stay at the
+    /// -90 dB floor until setup runs (and enhancements are on).
+    fn calibration_blocked(&self, cx: &App) -> Option<String> {
+        let cfg = &self.state.read(cx).config.engine;
+        if !cfg.direct {
+            return None;
+        }
+        if self.status.state != RunState::Running {
+            return Some("The engine isn't running yet. Wait for it to start, then calibrate.".into());
+        }
+        if !self.apo.installed || !self.apo.attached {
+            return Some(
+                "Direct mode isn't set up on this input yet. Use Set up in the Output card, then calibrate.".into(),
+            );
+        }
+        if self.apo.enhancements_off {
+            return Some("Audio enhancements are off for this input, so the effects (and their meters) can't run. Turn them on, then calibrate.".into());
+        }
+        if self.status.direct.as_ref().is_some_and(|d| !d.active) {
+            return Some(
+                "The effects aren't running on this input. Set up again in the Output card, then calibrate.".into(),
+            );
+        }
+        None
+    }
+
     fn start_mic_calibration(&mut self, cx: &mut Context<Self>) {
+        if let Some(reason) = self.calibration_blocked(cx) {
+            self.mic_calib_result = Some((reason, false));
+            cx.notify();
+            return;
+        }
         self.mic_calib_result = None;
         self.mic_calib =
             Some(MicCalib { talking: false, until: Instant::now() + CALIB_QUIET, quiet: vec![], talk: vec![] });
@@ -1038,6 +1086,15 @@ impl MainView {
     /// expander/gate thresholds between the measured noise and speech.
     fn finish_mic_calibration(&mut self, mut c: MicCalib, window: &mut Window, cx: &mut Context<Self>) {
         let noise = percentile(&mut c.quiet, 0.90);
+        if noise <= -89.0 {
+            // Every sample sat on the -90 dB floor: no signal reached the meters at all.
+            self.mic_calib_result = Some((
+                "No input signal received. Check that the right device is selected and its microphone level in Windows Sound settings, then try again.".into(),
+                false,
+            ));
+            cx.notify();
+            return;
+        }
         let mut voiced: Vec<f32> = c.talk.iter().copied().filter(|v| *v > noise + 10.0).collect();
         if voiced.len() < 10 {
             self.mic_calib_result = Some((
@@ -1116,6 +1173,11 @@ impl MainView {
     }
 
     fn start_calibration(&mut self, slot: u32, cx: &mut Context<Self>) {
+        if let Some(reason) = self.calibration_blocked(cx) {
+            self.calib_result = Some((slot, reason, false));
+            cx.notify();
+            return;
+        }
         self.calib_result = None;
         self.calib =
             Some(Calib { slot, talking: false, until: Instant::now() + CALIB_QUIET, quiet: vec![], talk: vec![] });
